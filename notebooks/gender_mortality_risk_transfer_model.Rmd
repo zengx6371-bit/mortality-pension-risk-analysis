@@ -1,0 +1,396 @@
+---
+title: "Gender-Specific Mortality Modeling and Risk Transfer Valuation"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    df_print: paged
+params:
+  excel_path: "/Users/xinzeng/Desktop/AIWorkshopPensionData20260415YB2545RDMFCLEAN_C_RiskTransfer_CrudeRate_LITE.xlsx"
+  interest_rate: 0.07
+  valuation_year: 2023
+  projection_years: 25
+---
+
+```{r full-analysis, warning=FALSE, message=FALSE, fig.width=8, fig.height=5}
+required_packages <- c(
+  "readxl",
+  "dplyr",
+  "tidyr",
+  "ggplot2",
+  "broom",
+  "scales",
+  "purrr",
+  "stringr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages, repos = "https://cloud.r-project.org")
+}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(broom)
+library(scales)
+library(purrr)
+library(stringr)
+
+excel_path <- params$excel_path
+interest_rate <- params$interest_rate
+valuation_year <- params$valuation_year
+projection_years <- params$projection_years
+
+exposure_raw <- read_excel(excel_path, sheet = "ExposureData", skip = 2)
+pension_raw <- read_excel(excel_path, sheet = "PensionData", skip = 2)
+
+names(exposure_raw) <- make.names(names(exposure_raw))
+names(pension_raw) <- make.names(names(pension_raw))
+
+exposure_data <- exposure_raw %>%
+  transmute(
+    year = as.integer(Year),
+    participant_id = Participant.ID,
+    gender = factor(Gender),
+    alive_start_year = as.numeric(AliveStartYear),
+    age_start_year = as.integer(AgeStartYear),
+    exposure_start_days = as.numeric(StartYear.Exposure),
+    alive_end_year = as.numeric(AliveEndYear),
+    age_end_year = as.integer(AgeEndYear),
+    exposure_end_days = as.numeric(EndYear.Exposure),
+    death_age = as.integer(IfDiedAgeAtDeath)
+  )
+
+pension_data <- pension_raw %>%
+  transmute(
+    pension_plan = Pension.Plan,
+    status = Status,
+    participant_id = Participant.ID,
+    gender = factor(Gender),
+    date_of_birth = as.Date(Date.of.Birth),
+    date_of_death = as.Date(Date.of.Death),
+    service_start_date = as.Date(Service.Start.Date),
+    service_end_date = as.Date(Service.End.Date),
+    termination_reason = Termination.Reason,
+    job_classification = Job.Classification,
+    ending_salary = as.numeric(Ending.Salary),
+    years_of_service = as.numeric(floor((service_end_date - service_start_date) / 365)),
+    monthly_benefit = 0.0165 * ending_salary / 12 * years_of_service,
+    alive = if_else(is.na(date_of_death) | date_of_death > as.Date("2022-12-31"), 1, 0),
+    age = as.integer(floor((as.Date("2023-01-01") - date_of_birth) / 365.25)),
+    in_payment = if_else(age >= 65, 1, 0)
+  )
+
+start_exposure <- exposure_data %>%
+  filter(!is.na(exposure_start_days), exposure_start_days > 0) %>%
+  transmute(
+    year,
+    participant_id,
+    gender,
+    age = age_start_year,
+    exposure_days = exposure_start_days
+  )
+
+end_exposure <- exposure_data %>%
+  filter(!is.na(exposure_end_days), exposure_end_days > 0) %>%
+  transmute(
+    year,
+    participant_id,
+    gender,
+    age = age_end_year,
+    exposure_days = exposure_end_days
+  )
+
+exposure_by_age_gender <- bind_rows(start_exposure, end_exposure) %>%
+  group_by(age, gender) %>%
+  summarise(
+    exposure = sum(exposure_days, na.rm = TRUE) / 365.25,
+    .groups = "drop"
+  )
+
+deaths_by_age_gender <- exposure_data %>%
+  filter(!is.na(death_age), death_age > 0) %>%
+  group_by(age = death_age, gender) %>%
+  summarise(
+    deaths = n(),
+    .groups = "drop"
+  )
+
+mortality_data <- exposure_by_age_gender %>%
+  full_join(deaths_by_age_gender, by = c("age", "gender")) %>%
+  mutate(
+    deaths = replace_na(deaths, 0L),
+    exposure = replace_na(exposure, 0),
+    crude_rate_per_1000 = if_else(exposure > 0, deaths / exposure * 1000, NA_real_),
+    mx = crude_rate_per_1000 / 1000
+  ) %>%
+  filter(exposure > 0, age >= 50, age <= 120) %>%
+  mutate(
+    gender = factor(gender),
+    male = if_else(gender == "Male", 1, 0)
+  )
+
+mortality_total <- mortality_data %>%
+  group_by(age) %>%
+  summarise(
+    gender = factor("Total", levels = c(levels(mortality_data$gender), "Total")),
+    exposure = sum(exposure, na.rm = TRUE),
+    deaths = sum(deaths, na.rm = TRUE),
+    crude_rate_per_1000 = deaths / exposure * 1000,
+    mx = crude_rate_per_1000 / 1000,
+    .groups = "drop"
+  )
+
+poisson_model <- glm(
+  deaths ~ age + gender + age:gender,
+  offset = log(exposure),
+  family = poisson(link = "log"),
+  data = mortality_data
+)
+
+dispersion_ratio <- sum(residuals(poisson_model, type = "pearson")^2) /
+  poisson_model$df.residual
+
+quasipoisson_model <- glm(
+  deaths ~ age + gender + age:gender,
+  offset = log(exposure),
+  family = quasipoisson(link = "log"),
+  data = mortality_data
+)
+
+total_model <- glm(
+  deaths ~ age,
+  offset = log(exposure),
+  family = poisson(link = "log"),
+  data = mortality_total
+)
+
+model_summary <- tidy(poisson_model, conf.int = TRUE)
+quasi_model_summary <- tidy(quasipoisson_model, conf.int = TRUE)
+total_model_summary <- tidy(total_model, conf.int = TRUE)
+
+prediction_grid <- expand_grid(
+  age = seq(50, 120, by = 1),
+  gender = levels(mortality_data$gender)
+) %>%
+  mutate(exposure = 1)
+
+prediction_grid <- prediction_grid %>%
+  mutate(
+    fitted_mx = as.numeric(predict(poisson_model, newdata = ., type = "response")),
+    fitted_rate_per_1000 = fitted_mx * 1000
+  )
+
+total_prediction_grid <- tibble(
+  age = seq(50, 120, by = 1),
+  exposure = 1
+) %>%
+  mutate(
+    gender = "Total",
+    fitted_mx = as.numeric(predict(total_model, newdata = ., type = "response")),
+    fitted_rate_per_1000 = fitted_mx * 1000
+  )
+
+fitted_mortality <- bind_rows(
+  prediction_grid,
+  total_prediction_grid %>%
+    select(age, gender, exposure, fitted_mx, fitted_rate_per_1000)
+)
+
+gender_mx_lookup <- prediction_grid %>%
+  select(age, gender, fitted_mx)
+
+total_mx_lookup <- total_prediction_grid %>%
+  select(age, fitted_mx)
+
+observed_mortality_plot_data <- bind_rows(
+  mortality_data %>%
+    transmute(age, gender = as.character(gender), crude_rate_per_1000),
+  mortality_total %>%
+    transmute(age, gender = as.character(gender), crude_rate_per_1000)
+)
+
+observed_fitted_plot <- ggplot() +
+  geom_point(
+    data = observed_mortality_plot_data,
+    aes(x = age, y = crude_rate_per_1000, color = gender),
+    alpha = 0.55,
+    size = 1.6
+  ) +
+  geom_line(
+    data = fitted_mortality,
+    aes(x = age, y = fitted_rate_per_1000, color = gender),
+    linewidth = 1
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    x = "Age",
+    y = "Mortality Rate per 1000",
+    color = "Gender"
+  ) +
+  theme_minimal()
+
+model_comparison <- mortality_data %>%
+  mutate(
+    fitted_deaths_gender_model = fitted(poisson_model),
+    fitted_rate_gender_model = fitted_deaths_gender_model / exposure * 1000
+  ) %>%
+  group_by(gender) %>%
+  summarise(
+    exposure = sum(exposure),
+    observed_deaths = sum(deaths),
+    fitted_deaths_gender_model = sum(fitted_deaths_gender_model),
+    observed_rate_per_1000 = observed_deaths / exposure * 1000,
+    fitted_rate_per_1000 = fitted_deaths_gender_model / exposure * 1000,
+    .groups = "drop"
+  )
+
+get_gender_mx <- function(age_value, gender_value) {
+  age_value <- pmin(pmax(round(age_value), 50), 120)
+  pred <- tibble(
+    age = age_value,
+    gender = factor(gender_value, levels = levels(mortality_data$gender)),
+    exposure = 1
+  )
+  as.numeric(predict(poisson_model, newdata = pred, type = "response"))
+}
+
+get_total_mx <- function(age_value) {
+  age_value <- pmin(pmax(round(age_value), 50), 120)
+  pred <- tibble(
+    age = age_value,
+    exposure = 1
+  )
+  as.numeric(predict(total_model, newdata = pred, type = "response"))
+}
+
+calculate_annuity_pv <- function(age, gender, annual_benefit, model_type = c("gender", "total")) {
+  model_type <- match.arg(model_type)
+  if (is.na(age) || is.na(annual_benefit) || annual_benefit <= 0) {
+    return(NA_real_)
+  }
+  if (age < 50) {
+    return(NA_real_)
+  }
+  projected_ages <- pmin(pmax(round(age + seq_len(projection_years) - 1), 50), 120)
+  mx <- if (model_type == "gender") {
+    lookup <- gender_mx_lookup %>% filter(gender == !!gender)
+    lookup$fitted_mx[match(projected_ages, lookup$age)]
+  } else {
+    total_mx_lookup$fitted_mx[match(projected_ages, total_mx_lookup$age)]
+  }
+  qx <- pmin(pmax(mx, 0), 1)
+  survival_probability <- cumprod(1 - qx)
+  discount_factor <- 1 / ((1 + interest_rate) ^ (seq_len(projection_years) - 0.5))
+  sum(annual_benefit * survival_probability * discount_factor, na.rm = TRUE)
+}
+
+valuation_data <- pension_data %>%
+  filter(
+    !is.na(age),
+    !is.na(monthly_benefit),
+    alive == 1,
+    in_payment == 1,
+    age >= 50
+  ) %>%
+  mutate(
+    annual_benefit = monthly_benefit * 12
+  )
+
+valuation_sample <- valuation_data %>%
+  mutate(
+    pv_gender_model = pmap_dbl(
+      list(age, gender, annual_benefit),
+      ~ calculate_annuity_pv(..1, as.character(..2), ..3, "gender")
+    ),
+    pv_total_model = pmap_dbl(
+      list(age, gender, annual_benefit),
+      ~ calculate_annuity_pv(..1, as.character(..2), ..3, "total")
+    ),
+    pv_difference = pv_gender_model - pv_total_model,
+    pv_difference_pct = pv_difference / pv_total_model
+  )
+
+valuation_summary <- valuation_sample %>%
+  group_by(gender) %>%
+  summarise(
+    participants = n(),
+    total_pv_gender_model = sum(pv_gender_model, na.rm = TRUE),
+    total_pv_total_model = sum(pv_total_model, na.rm = TRUE),
+    total_difference = total_pv_gender_model - total_pv_total_model,
+    total_difference_pct = total_difference / total_pv_total_model,
+    average_pv_gender_model = mean(pv_gender_model, na.rm = TRUE),
+    average_pv_total_model = mean(pv_total_model, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+valuation_total_summary <- valuation_sample %>%
+  summarise(
+    gender = "Total",
+    participants = n(),
+    total_pv_gender_model = sum(pv_gender_model, na.rm = TRUE),
+    total_pv_total_model = sum(pv_total_model, na.rm = TRUE),
+    total_difference = total_pv_gender_model - total_pv_total_model,
+    total_difference_pct = total_difference / total_pv_total_model,
+    average_pv_gender_model = mean(pv_gender_model, na.rm = TRUE),
+    average_pv_total_model = mean(pv_total_model, na.rm = TRUE)
+  )
+
+valuation_plot_data <- valuation_sample %>%
+  select(participant_id, gender, pv_gender_model, pv_total_model) %>%
+  pivot_longer(
+    cols = c(pv_gender_model, pv_total_model),
+    names_to = "model",
+    values_to = "pv"
+  )
+
+valuation_plot <- ggplot(valuation_plot_data, aes(x = gender, y = pv, fill = model)) +
+  geom_boxplot(outlier.alpha = 0.15) +
+  scale_y_continuous(labels = dollar) +
+  labs(
+    x = "Gender",
+    y = "Present Value",
+    fill = "Model"
+  ) +
+  theme_minimal()
+
+output_dir <- dirname(excel_path)
+
+write.csv(
+  mortality_data,
+  file.path(output_dir, "r_mortality_model_data.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  fitted_mortality,
+  file.path(output_dir, "r_fitted_mortality.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  bind_rows(valuation_summary, valuation_total_summary),
+  file.path(output_dir, "r_valuation_summary.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  model_summary,
+  file.path(output_dir, "r_poisson_model_summary.csv"),
+  row.names = FALSE
+)
+
+model_summary
+quasi_model_summary
+total_model_summary
+dispersion_ratio
+model_comparison
+bind_rows(valuation_summary, valuation_total_summary)
+observed_fitted_plot
+valuation_plot
+```
